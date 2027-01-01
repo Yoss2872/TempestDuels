@@ -1,5 +1,6 @@
 name: Duelos
-version: 0.1.0
+version: 0.2.0
+softdepend: [Vault]
 main: me.duelos.Duelos
 api-version: '26.3'
 commands:

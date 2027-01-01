@@ -1,6 +1,8 @@
 package me.duelos;
 
+import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
@@ -25,6 +27,17 @@ final class Listeners implements Listener {
 
     private Duelos.Duel duel(org.bukkit.entity.Entity e) { return plugin.duels.get(e.getUniqueId()); }
 
+    /** Arena con duelo en curso en la que este jugador no deberia estar. */
+    private boolean occupied(Player p, Location l) {
+        if (p.getGameMode() == GameMode.SPECTATOR) return false;
+        Arena a = arenaAt(l);
+        return a != null && a.busy;
+    }
+
+    private void warnOccupied(Player p) {
+        p.sendActionBar(Component.text("Arena ocupada", NamedTextColor.RED));
+    }
+
     private Arena arenaAt(Location l) {
         for (Arena a : plugin.arenas.values()) if (a.contains(l)) return a;
         return null;
@@ -36,7 +49,10 @@ final class Listeners implements Listener {
     public void join(PlayerJoinEvent e) {
         Player p = e.getPlayer();
         plugin.getServer().getScheduler().runTask(plugin, () -> {
-            if (p.isOnline() && !p.isDead()) PlayerState.restore(plugin.states, p);
+            if (!p.isOnline() || p.isDead()) return;
+            PlayerState.restore(plugin.states, p);
+            if (duel(p) == null && occupied(p, p.getLocation()))
+                p.teleport(plugin.getServer().getWorlds().get(0).getSpawnLocation());
         });
     }
 
@@ -48,7 +64,7 @@ final class Listeners implements Listener {
         Duelos.Duel d = duel(p);
         if (d == null) return;
         d.over = false; // si estaba por cerrarse, cerrarlo ya, con el jugador aun conectado
-        plugin.end(d, d.fighting ? d.other(p.getUniqueId()) : null, p.getName() + " salio.");
+        plugin.end(d, d.fighting ? d.other(p.getUniqueId()) : null, p.getName() + " salió.");
     }
 
     @EventHandler
@@ -99,7 +115,7 @@ final class Listeners implements Listener {
             if (totem && e.getCause() != EntityDamageEvent.DamageCause.VOID
                     && e.getCause() != EntityDamageEvent.DamageCause.KILL) return;
             e.setCancelled(true); // nadie muere de verdad: no cae nada al suelo
-            plugin.finish(d, d.other(p.getUniqueId()), p.getName() + " cayo.");
+            plugin.finish(d, d.other(p.getUniqueId()), p.getName() + " cayó.");
         }
     }
 
@@ -133,8 +149,15 @@ final class Listeners implements Listener {
     public void move(PlayerMoveEvent e) {
         Player p = e.getPlayer();
         Duelos.Duel d = duel(p);
-        if (d == null || d.over) return;
         Location to = e.getTo();
+        if (d == null) {
+            if (occupied(p, to) && !occupied(p, e.getFrom())) {
+                e.setTo(e.getFrom());
+                warnOccupied(p);
+            }
+            return;
+        }
+        if (d.over) return;
         if (!d.fighting) {
             if (e.getFrom().getX() != to.getX() || e.getFrom().getZ() != to.getZ()) {
                 Location stay = e.getFrom().clone();
@@ -154,7 +177,12 @@ final class Listeners implements Listener {
     @EventHandler
     public void teleport(PlayerTeleportEvent e) {
         Duelos.Duel d = duel(e.getPlayer());
-        if (d != null && !d.over && !d.arena.contains(e.getTo())) e.setCancelled(true);
+        if (d != null) {
+            if (!d.over && !d.arena.contains(e.getTo())) e.setCancelled(true);
+        } else if (occupied(e.getPlayer(), e.getTo())) {
+            e.setCancelled(true);
+            warnOccupied(e.getPlayer());
+        }
     }
 
     @EventHandler
