@@ -1,0 +1,30 @@
+DUELOS - etapa 1 (1v1, 16 kits, arenas y reseteo)
+
+COMPILAR (con GitHub, sin instalar nada)
+1. Crea un repositorio en github.com y sube pom.xml y la carpeta src (Add file > Upload files).
+2. Add file > Create new file, escribe como nombre .github/workflows/build.yml
+   y pega el contenido del build.yml de este zip. Guarda (Commit).
+3. En la pestana Actions, espera a que termine "Compilar". Descarga "Duelos" (trae el .jar).
+   Si sale en rojo, copia el error y mandamelo.
+Con PC: instala JDK 25 y Maven, y ejecuta  mvn package  (el jar queda en target/).
+
+CREAR UNA ARENA
+1. /setduelarena arena1 todos   -> toca con el palo dos esquinas opuestas.
+   Incluye el piso, el aire de arriba y el agua (sumo). Maximo 500,000 bloques.
+2. Parate donde empieza cada jugador: /setduelspawn arena1  y  /setduelspawn2 arena1
+Para sumo haz una arena aparte: /setduelarena sumo1 sumo
+Si cambias la construccion, vuelve a usar /setduelarena.
+
+JUGAR
+/duel send <jugador>  o  /duel send <jugador> <kit>
+/duel accept <jugador>, /duel deny <jugador>, /duel cancel, /queue leave
+
+OJO
+- El contenido de cofres y el texto de carteles dentro de la arena no se restaura.
+- Aun no hay apuestas, premios, carteles, ranking, 2v2 ni FFA.
+
+PRUEBAS ANTES DE ABRIR (con backup y dos cuentas con objetos de survival)
+- Duelo normal: los dos recuperan inventario, XP y ubicacion.
+- Salirse a mitad del duelo y volver a entrar.
+- Apagar el servidor a mitad del duelo.
+- Romper y poner bloques: la arena queda como antes.

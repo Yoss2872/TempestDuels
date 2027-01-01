@@ -1,0 +1,18 @@
+name: Duelos
+version: 0.1.0
+main: me.duelos.Duelos
+api-version: '26.3'
+commands:
+  duel:
+    description: Duelos PvP
+  queue:
+    description: /queue leave cancela tu reto pendiente
+  setduelarena:
+    permission: duelos.admin
+  setduelspawn:
+    permission: duelos.admin
+  setduelspawn2:
+    permission: duelos.admin
+permissions:
+  duelos.admin:
+    default: op
