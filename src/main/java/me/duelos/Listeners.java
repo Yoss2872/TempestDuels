@@ -318,7 +318,7 @@ final class Listeners implements Listener {
             Player t = plugin.getServer().getPlayer(m.target);
             plugin.getServer().getScheduler().runTask(plugin, () -> {
                 p.closeInventory();
-                if (t != null) plugin.sendRequest(p, t, m.chosen);
+                if (t != null) plugin.sendRequest(p, t, m.chosen, m.bet);
             });
         }
     }

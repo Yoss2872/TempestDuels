@@ -1,6 +1,6 @@
 name: Duelos
-version: 0.2.1
-softdepend: [Vault]
+version: 0.3.0
+softdepend: [Vault, Essentials]
 main: me.duelos.Duelos
 api-version: '26.3'
 commands:
@@ -13,6 +13,8 @@ commands:
   setduelspawn:
     permission: duelos.admin
   setduelspawn2:
+    permission: duelos.admin
+  duelscoreboard:
     permission: duelos.admin
 permissions:
   duelos.admin:
