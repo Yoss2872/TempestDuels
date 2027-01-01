@@ -9,6 +9,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.*;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -19,6 +20,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.util.*;
 
 public final class Duelos extends JavaPlugin {
@@ -82,6 +84,7 @@ public final class Duelos extends JavaPlugin {
         wandKey = new NamespacedKey(this, "wand");
         kits = new Kits(getDataFolder());
         getConfig().addDefault("premio", 100.0);
+        getConfig().addDefault("premios-por-dia-misma-persona", 3);
         getConfig().options().copyDefaults(true);
         saveConfig();
         File[] files = arenaFolder.listFiles((d, n) -> n.endsWith(".yml"));
@@ -366,18 +369,41 @@ public final class Duelos extends JavaPlugin {
                     .append(Component.text(" en ", NamedTextColor.WHITE))
                     .append(Component.text(kitName(d.kit), NamedTextColor.YELLOW))
                     .append(Component.text(" con " + String.format(Locale.US, "%.1f", hearts) + " ❤", NamedTextColor.RED)));
-            reward(won);
+            reward(won, lost);
         }
         d.arena.reset();
         d.arena.busy = false;
     }
 
-    private void reward(Player p) {
+    private void reward(Player p, Player loser) {
         double amount = getConfig().getDouble("premio", 100);
         if (amount <= 0 || getServer().getPluginManager().getPlugin("Vault") == null) return;
         var provider = getServer().getServicesManager().getRegistration(Economy.class);
         if (provider == null) return;
         Economy economy = provider.getProvider();
+        // Se cuenta por pareja, gane quien gane, y se guarda para que sobreviva a reinicios.
+        File file = new File(getDataFolder(), "premios.yml");
+        YamlConfiguration data = YamlConfiguration.loadConfiguration(file);
+        String today = LocalDate.now().toString();
+        if (!today.equals(data.getString("fecha"))) {
+            data = new YamlConfiguration();
+            data.set("fecha", today);
+        }
+        String a = p.getUniqueId().toString(), b = loser.getUniqueId().toString();
+        String pair = "parejas." + (a.compareTo(b) < 0 ? a + "_" + b : b + "_" + a);
+        int used = data.getInt(pair);
+        int max = getConfig().getInt("premios-por-dia-misma-persona", 3);
+        if (used >= max) {
+            msg(p, "Sin premio: ya se dieron " + max + " hoy entre ustedes dos.", NamedTextColor.GRAY);
+            return;
+        }
+        data.set(pair, used + 1);
+        try {
+            data.save(file);
+        } catch (IOException e) {
+            getLogger().warning("No pude guardar premios.yml, no se paga el premio: " + e);
+            return;
+        }
         if (economy.depositPlayer(p, amount).transactionSuccess())
             msg(p, "Ganaste " + economy.format(amount) + " por tu victoria.", NamedTextColor.GREEN);
     }
