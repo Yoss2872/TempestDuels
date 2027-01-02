@@ -36,21 +36,24 @@ final class Carteles implements Listener {
     public void create(SignChangeEvent e) {
         var plain = PlainTextComponentSerializer.plainText();
         Component first = e.line(0), second = e.line(1);
-        if (first == null || !plain.serialize(first).trim().equalsIgnoreCase("[duelo]")) return;
+        if (first == null) return;
+        String header = plain.serialize(first).trim().toLowerCase(Locale.ROOT);
+        boolean ffa = header.equals("[ffa]");
+        if (!ffa && !header.equals("[duelo]")) return;
         Player p = e.getPlayer();
         String kit = second == null ? "" : plain.serialize(second).trim().toLowerCase(Locale.ROOT);
         if (!p.hasPermission("duelos.admin") || !plugin.kits.exists(kit)) {
-            Duelos.msg(p, "Escribe [duelo] y debajo el nombre del kit (solo OP).", NamedTextColor.RED);
+            Duelos.msg(p, "Escribe [duelo] o [ffa] y debajo el nombre del kit (solo OP).", NamedTextColor.RED);
             return;
         }
-        e.line(0, Component.text("[Duelo]", NamedTextColor.GOLD));
+        e.line(0, Component.text(ffa ? "[FFA]" : "[Duelo]", NamedTextColor.GOLD));
         e.line(1, Component.text(Duelos.kitName(kit), NamedTextColor.DARK_BLUE));
         e.line(2, Component.text("Clic para jugar"));
         e.line(3, Component.empty());
         var block = e.getBlock();
         plugin.getServer().getScheduler().runTask(plugin, () -> {
             if (!(block.getState() instanceof Sign sign)) return;
-            sign.getPersistentDataContainer().set(key, PersistentDataType.STRING, kit);
+            sign.getPersistentDataContainer().set(key, PersistentDataType.STRING, ffa ? "ffa:" + kit : kit);
             sign.setWaxed(true);
             sign.update();
         });
@@ -65,6 +68,10 @@ final class Carteles implements Listener {
         e.setCancelled(true);
         Player p = e.getPlayer();
         if (plugin.duels.containsKey(p.getUniqueId())) return;
+        if (kit.startsWith("ffa:")) {
+            plugin.matches.joinFfa(p, kit.substring(4));
+            return;
+        }
         Player other = waiting.containsKey(kit) ? plugin.getServer().getPlayer(waiting.get(kit)) : null;
         if (other == null) {
             leave(p.getUniqueId());
@@ -74,7 +81,7 @@ final class Carteles implements Listener {
                     + Duelos.kitName(kit) + ". ¡Toca el cartel en /warp duelos!", NamedTextColor.WHITE)));
         } else if (other.equals(p)) {
             Duelos.msg(p, "Ya estás esperando. /queue leave para salir.", NamedTextColor.GRAY);
-        } else if (!plugin.startDuel(other, p, kit, 0)) {
+        } else if (!plugin.matches.start(List.of(other), List.of(p), kit, 0)) {
             Duelos.msg(other, "No se pudo empezar, sigues en espera.", NamedTextColor.GRAY);
         }
     }

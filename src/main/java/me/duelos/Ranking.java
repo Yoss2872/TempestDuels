@@ -2,10 +2,10 @@ package me.duelos;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Display;
-import org.bukkit.entity.Player;
 import org.bukkit.entity.TextDisplay;
 
 import java.io.File;
@@ -37,19 +37,23 @@ final class Ranking {
         return (int) Math.round(sum / plugin.kits.names().size());
     }
 
-    /** Elo: entre iguales +-10; ganarle a alguien mejor da hasta 20. Devuelve los puntos movidos. */
-    int record(Player winner, Player loser, String kit) {
-        String w = winner.getUniqueId().toString(), l = loser.getUniqueId().toString();
-        int rw = get(w, kit), rl = get(l, kit);
-        double expected = 1 / (1 + Math.pow(10, (rl - rw) / 400.0));
-        int delta = (int) Math.round(20 * (1 - expected));
-        points.set(w + ".name", winner.getName());
-        points.set(l + ".name", loser.getName());
-        points.set(w + ".kits." + kit, rw + delta);
-        points.set(l + ".kits." + kit, Math.max(0, rl - delta));
+    /** Elo con el promedio de cada equipo: entre iguales +-10, maximo 20. Devuelve los puntos movidos. */
+    int record(List<UUID> winners, List<UUID> losers, String kit) {
+        double rw = winners.stream().mapToInt(u -> get(u.toString(), kit)).average().orElse(START);
+        double rl = losers.stream().mapToInt(u -> get(u.toString(), kit)).average().orElse(START);
+        int delta = (int) Math.round(20 * (1 - 1 / (1 + Math.pow(10, (rl - rw) / 400.0))));
+        winners.forEach(u -> add(u, kit, delta));
+        losers.forEach(u -> add(u, kit, -delta));
         save(points, pointsFile);
         refresh();
         return delta;
+    }
+
+    private void add(UUID u, String kit, int delta) {
+        String id = u.toString();
+        String name = Bukkit.getOfflinePlayer(u).getName();
+        if (name != null) points.set(id + ".name", name);
+        points.set(id + ".kits." + kit, Math.max(0, get(id, kit) + delta));
     }
 
     private Component text(String type) {

@@ -23,7 +23,7 @@ final class Arena {
     int[] min, max;
     Location spawn1, spawn2;
     List<String> snapshot;
-    boolean busy;
+    boolean busy, ffa;
 
     Arena(String name) { this.name = name; }
 
@@ -86,6 +86,7 @@ final class Arena {
         YamlConfiguration y = new YamlConfiguration();
         y.set("kits", new ArrayList<>(kits));
         y.set("world", world);
+        y.set("ffa", ffa);
         y.set("spawn1", spawn1);
         y.set("spawn2", spawn2);
         if (min != null) {
@@ -105,6 +106,7 @@ final class Arena {
         YamlConfiguration y = YamlConfiguration.loadConfiguration(yml);
         a.kits.addAll(y.getStringList("kits"));
         a.world = y.getString("world");
+        a.ffa = y.getBoolean("ffa");
         a.spawn1 = y.getLocation("spawn1");
         a.spawn2 = y.getLocation("spawn2");
         if (y.contains("min")) {

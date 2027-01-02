@@ -3,12 +3,10 @@ package me.duelos;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.TextDecoration;
-import net.kyori.adventure.title.Title;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.*;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -18,31 +16,49 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.io.IOException;
-import java.time.Duration;
-import java.time.LocalDate;
 import java.util.*;
 
 public final class Duelos extends JavaPlugin {
-    record Request(UUID from, UUID to, String kit, double bet, long expires) { }
+    record Request(UUID from, UUID to, String kit, double bet, boolean team, long expires) { }
 
+    /** Un duelo (dos equipos) o la participacion de un jugador en un FFA. */
     static final class Duel {
-        final UUID a, b;
+        final List<UUID> teamA, teamB;
         final String kit;
         final Arena arena;
+        final boolean ffa;
+        final Set<UUID> out = new HashSet<>();
         final Map<UUID, Integer> hits = new HashMap<>();
-        boolean fighting, over;
+        boolean fighting, over, closed;
         int seconds = 5;
         double bet;
         String betId;
+        UUID lastAttacker;
+        long lastHit, protectedUntil;
 
-        Duel(UUID a, UUID b, String kit, Arena arena) {
-            this.a = a;
-            this.b = b;
+        Duel(List<UUID> teamA, List<UUID> teamB, String kit, Arena arena, boolean ffa) {
+            this.teamA = teamA;
+            this.teamB = teamB;
             this.kit = kit;
             this.arena = arena;
+            this.ffa = ffa;
         }
 
-        UUID other(UUID u) { return u.equals(a) ? b : a; }
+        List<UUID> members() {
+            List<UUID> all = new ArrayList<>(teamA);
+            all.addAll(teamB);
+            return all;
+        }
+
+        List<UUID> team(UUID u) { return teamA.contains(u) ? teamA : teamB; }
+
+        UUID rivalLeader(UUID u) { return (teamA.contains(u) ? teamB : teamA).get(0); }
+
+        boolean teamOut(UUID u) { return out.containsAll(team(u)); }
+
+        UUID recentAttacker() {
+            return System.currentTimeMillis() - lastHit < Partidas.COMBAT_MS ? lastAttacker : null;
+        }
     }
 
     /** Menu de kits (para retar) o editor de un kit. */
@@ -51,6 +67,7 @@ public final class Duelos extends JavaPlugin {
         final String editing;
         String chosen;
         double bet;
+        boolean team;
         Inventory inventory;
 
         Menu(UUID target, String editing) {
@@ -73,6 +90,8 @@ public final class Duelos extends JavaPlugin {
     Economia economy;
     Ranking ranking;
     Carteles signs;
+    Partidas matches;
+    final Equipos parties = new Equipos();
     File states, arenaFolder;
     NamespacedKey wandKey;
     final Map<String, Arena> arenas = new LinkedHashMap<>();
@@ -89,6 +108,7 @@ public final class Duelos extends JavaPlugin {
         wandKey = new NamespacedKey(this, "wand");
         kits = new Kits(getDataFolder());
         getConfig().addDefault("premio", 100.0);
+        getConfig().addDefault("premio-ffa", 500.0);
         getConfig().addDefault("premios-por-dia-misma-persona", 3);
         getConfig().options().copyDefaults(true);
         saveConfig();
@@ -105,6 +125,7 @@ public final class Duelos extends JavaPlugin {
         economy = new Economia(this);
         ranking = new Ranking(this);
         signs = new Carteles(this);
+        matches = new Partidas(this);
         getServer().getPluginManager().registerEvents(signs, this);
         getServer().getScheduler().runTask(this, economy::refundPending);
         getServer().getScheduler().runTaskTimer(this, ranking::refresh, 40, 100);
@@ -114,20 +135,8 @@ public final class Duelos extends JavaPlugin {
 
     @Override
     public void onDisable() {
-        for (Duel d : new HashSet<>(duels.values())) {
-            d.over = true;
-            restore(d.a);
-            restore(d.b);
-            economy.release(d.betId, null);
-            d.arena.reset();
-        }
-        duels.clear();
+        if (matches != null) matches.shutdown();
         if (ranking != null) ranking.shutdown();
-    }
-
-    private void restore(UUID u) {
-        Player p = Bukkit.getPlayer(u);
-        if (p != null) PlayerState.restore(states, p);
     }
 
     static Component prefix() {
@@ -145,11 +154,11 @@ public final class Duelos extends JavaPlugin {
         };
     }
 
-    private void sendChallenge(Player from, Player to, String kit, double bet) {
+    private void sendChallenge(Player from, Player to, String kit, double bet, boolean team) {
         String accept = "/duel accept " + from.getName(), deny = "/duel deny " + from.getName();
         to.sendMessage(prefix()
                 .append(Component.text(from.getName(), NamedTextColor.AQUA))
-                .append(Component.text(" te ha mandado un duelo con el kit ", NamedTextColor.WHITE))
+                .append(Component.text(" te ha mandado un duelo " + (team ? "2 vs 2 " : "") + "con el kit ", NamedTextColor.WHITE))
                 .append(Component.text(kitName(kit), NamedTextColor.YELLOW))
                 .append(Component.text(bet > 0 ? " (apuesta de " + money(bet) + " cada uno)" : "", NamedTextColor.GREEN))
                 .append(Component.text(". ¿Aceptas?", NamedTextColor.WHITE)));
@@ -186,7 +195,7 @@ public final class Duelos extends JavaPlugin {
     private void duelCommand(Player p, String[] args) {
         String sub = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
         switch (sub) {
-            case "send" -> {
+            case "send", "2v2" -> {
                 if (args.length < 2) { help(p); return; }
                 Player t = Bukkit.getPlayerExact(args[1]);
                 if (t == null || t.equals(p)) { msg(p, "Jugador no válido.", NamedTextColor.RED); return; }
@@ -200,15 +209,23 @@ public final class Duelos extends JavaPlugin {
                     if (bet <= 0) { msg(p, "Kit o apuesta no válidos.", NamedTextColor.RED); return; }
                 }
                 if (args.length > next) { help(p); return; }
-                if (kit != null) sendRequest(p, t, kit, bet);
-                else openMenu(p, t, bet);
+                boolean team = sub.equals("2v2");
+                if (kit != null) sendRequest(p, t, kit, bet, team);
+                else openMenu(p, t, bet, team);
             }
+            case "party" -> parties.command(p, args);
+            case "ffa" -> {
+                if (args.length < 2) msg(p, "/duel ffa <kit>", NamedTextColor.YELLOW);
+                else matches.joinFfa(p, args[1].toLowerCase(Locale.ROOT));
+            }
+            case "leave" -> matches.leave(p);
+            case "ffaarena" -> toggleFfa(p, args);
             case "accept" -> answer(p, args, true);
             case "deny" -> answer(p, args, false);
             case "cancel" -> {
                 Duel d = duels.get(p.getUniqueId());
                 if (d == null || d.fighting) msg(p, "No tienes un duelo por empezar.", NamedTextColor.RED);
-                else end(d, null, p.getName() + " canceló el duelo.");
+                else matches.end(d, null, p.getName() + " canceló el duelo.");
             }
             case "kit" -> {
                 if (!p.hasPermission("duelos.admin") || args.length < 3 || !args[1].equalsIgnoreCase("edit")
@@ -244,9 +261,23 @@ public final class Duelos extends JavaPlugin {
         } else msg(p, "Uso: /duelscoreboard set|remove [general|kit]", NamedTextColor.RED);
     }
 
+    private void toggleFfa(Player p, String[] args) {
+        Arena a = args.length < 2 ? null : arenas.get(args[1].toLowerCase(Locale.ROOT));
+        if (!p.hasPermission("duelos.admin") || a == null || a.busy) {
+            msg(p, "Uso (OP): /duel ffaarena <arena creada y libre>", NamedTextColor.RED);
+            return;
+        }
+        a.ffa = !a.ffa;
+        saveArena(p, a);
+        msg(p, "La arena " + a.name + (a.ffa ? " ahora es de FFA." : " vuelve a ser de duelos."), NamedTextColor.AQUA);
+    }
+
     private void help(Player p) {
         msg(p, "/duel send <jugador> [kit] [apuesta]", NamedTextColor.YELLOW);
         msg(p, "/duel accept <jugador>  |  /duel deny <jugador>", NamedTextColor.YELLOW);
+        msg(p, "/duel party invite|accept <jugador>  |  /duel party leave", NamedTextColor.YELLOW);
+        msg(p, "/duel 2v2 <líder rival> [kit] [apuesta]", NamedTextColor.YELLOW);
+        msg(p, "/duel ffa <kit>  |  /duel leave", NamedTextColor.YELLOW);
         msg(p, "/duel cancel (durante la cuenta atrás)  |  /queue leave", NamedTextColor.YELLOW);
         msg(p, "Kits: " + String.join(", ", kits.names()), NamedTextColor.GRAY);
         if (p.hasPermission("duelos.admin")) {
@@ -254,7 +285,8 @@ public final class Duelos extends JavaPlugin {
             msg(p, "/setduelspawn <nombre>  |  /setduelspawn2 <nombre>", NamedTextColor.AQUA);
             msg(p, "/duel kit edit <kit>", NamedTextColor.AQUA);
             msg(p, "/duelscoreboard set|remove [general|kit]", NamedTextColor.AQUA);
-            msg(p, "Cartel: línea 1 [duelo], línea 2 el kit", NamedTextColor.AQUA);
+            msg(p, "/duel ffaarena <arena>", NamedTextColor.AQUA);
+            msg(p, "Cartel: línea 1 [duelo] o [ffa], línea 2 el kit", NamedTextColor.AQUA);
         }
     }
 
@@ -264,16 +296,29 @@ public final class Duelos extends JavaPlugin {
         msg(p, r == null && !queued ? "No tienes retos pendientes." : "Reto cancelado.", NamedTextColor.YELLOW);
     }
 
-    void sendRequest(Player p, Player t, String kit, double bet) {
+    /** Los dos equipos de un reto, o null (avisando) si no son validos. */
+    private List<List<Player>> teams(Player notify, Player from, Player to, boolean team) {
+        List<Player> a = team ? parties.team(from.getUniqueId()) : List.of(from);
+        List<Player> b = team ? parties.team(to.getUniqueId()) : List.of(to);
+        if (a == null || b == null || !a.get(0).equals(from) || a.contains(to)) {
+            msg(notify, "Para el 2v2 ambos necesitan party, y reta el líder.", NamedTextColor.RED);
+            return null;
+        }
+        return List.of(a, b);
+    }
+
+    void sendRequest(Player p, Player t, String kit, double bet, boolean team) {
         if (!kits.exists(kit)) { msg(p, "Ese kit no existe.", NamedTextColor.RED); return; }
-        if (duels.containsKey(p.getUniqueId()) || duels.containsKey(t.getUniqueId())) {
-            msg(p, "Uno de los dos ya está en un duelo.", NamedTextColor.RED);
+        List<List<Player>> teams = teams(p, p, t, team);
+        if (teams == null) return;
+        Player rival = teams.get(1).get(0);
+        List<Player> all = new ArrayList<>(teams.get(0));
+        all.addAll(teams.get(1));
+        if (all.stream().anyMatch(x -> duels.containsKey(x.getUniqueId()))) {
+            msg(p, "Alguno ya está en un duelo.", NamedTextColor.RED);
             return;
         }
-        if (freeArena(kit, p, t) == null) {
-            msg(p, noArena(kit), NamedTextColor.RED);
-            return;
-        }
+        if (matches.freeArena(kit, all) == null) { msg(p, matches.noArena(kit), NamedTextColor.RED); return; }
         if (bet > 0 && !economy.has(p, bet)) {
             msg(p, "No tienes " + money(bet) + " para apostar.", NamedTextColor.RED);
             return;
@@ -283,9 +328,9 @@ public final class Duelos extends JavaPlugin {
             msg(p, "Ya tienes un reto pendiente. Usa /queue leave.", NamedTextColor.RED);
             return;
         }
-        outgoing.put(p.getUniqueId(), new Request(p.getUniqueId(), t.getUniqueId(), kit, bet, System.currentTimeMillis() + 60_000));
-        msg(p, "Reto enviado a " + t.getName() + " (" + kitName(kit) + ").", NamedTextColor.GREEN);
-        sendChallenge(p, t, kit, bet);
+        outgoing.put(p.getUniqueId(), new Request(p.getUniqueId(), rival.getUniqueId(), kit, bet, team, System.currentTimeMillis() + 60_000));
+        msg(p, "Reto enviado a " + rival.getName() + " (" + kitName(kit) + ").", NamedTextColor.GREEN);
+        sendChallenge(p, rival, kit, bet, team);
     }
 
     private void answer(Player p, String[] args, boolean accept) {
@@ -301,202 +346,17 @@ public final class Duelos extends JavaPlugin {
             msg(p, "Reto rechazado.", NamedTextColor.YELLOW);
             return;
         }
-        if (duels.containsKey(p.getUniqueId()) || duels.containsKey(from.getUniqueId()) || p.isDead() || from.isDead()) {
-            msg(p, "Ahora no se puede empezar.", NamedTextColor.RED);
-            return;
-        }
-        startDuel(from, p, r.kit(), r.bet());
-    }
-
-    /** Busca arena, retiene la apuesta y empieza. */
-    boolean startDuel(Player a, Player b, String kit, double bet) {
-        if (duels.containsKey(a.getUniqueId()) || duels.containsKey(b.getUniqueId()) || a.isDead() || b.isDead()) {
-            msg(b, "Ahora no se puede empezar.", NamedTextColor.RED);
-            return false;
-        }
-        Arena arena = freeArena(kit, a, b);
-        if (arena == null) { msg(b, noArena(kit), NamedTextColor.RED); return false; }
-        String betId = null;
-        if (bet > 0) {
-            betId = economy.hold(a, b, bet);
-            if (betId == null) {
-                msg(a, "Alguno no tiene " + money(bet) + " para la apuesta.", NamedTextColor.RED);
-                msg(b, "Alguno no tiene " + money(bet) + " para la apuesta.", NamedTextColor.RED);
-                return false;
-            }
-        }
-        if (!start(a, b, kit, arena)) {
-            economy.release(betId, null);
-            return false;
-        }
-        Duel d = duels.get(a.getUniqueId());
-        d.bet = bet;
-        d.betId = betId;
-        for (Player p : List.of(a, b)) {
-            outgoing.remove(p.getUniqueId());
-            signs.leave(p.getUniqueId());
-        }
-        return true;
-    }
-
-    /** Una arena lista, sin duelo y sin otros jugadores dentro. */
-    private Arena freeArena(String kit, Player a, Player b) {
-        return arenas.values().stream()
-                .filter(x -> x.ready() && !x.busy && x.world() != null && x.kits.contains(kit))
-                .filter(x -> x.world().getPlayers().stream().noneMatch(o -> !o.equals(a) && !o.equals(b)
-                        && o.getGameMode() != GameMode.SPECTATOR && x.contains(o.getLocation())))
-                .findFirst().orElse(null);
-    }
-
-    private String noArena(String kit) {
-        boolean any = arenas.values().stream().anyMatch(x -> x.ready() && x.kits.contains(kit));
-        return any ? "Arena ocupada, intenta en un momento." : "No hay arenas disponibles para ese kit.";
-    }
-
-    // ---------- Duelo ----------
-
-    private boolean start(Player a, Player b, String kit, Arena arena) {
-        for (Player p : List.of(a, b)) {
-            p.closeInventory(); // devuelve lo que tenga en el cursor antes de guardar
-            p.leaveVehicle();
-        }
-        try {
-            PlayerState.save(states, a);
-            PlayerState.save(states, b);
-        } catch (IOException e) {
-            PlayerState.file(states, a).delete();
-            PlayerState.file(states, b).delete();
-            getLogger().severe("No pude guardar inventarios: " + e);
-            msg(a, "Error al guardar tu inventario; duelo cancelado.", NamedTextColor.RED);
-            msg(b, "Error al guardar tu inventario; duelo cancelado.", NamedTextColor.RED);
-            return false;
-        }
-        Duel d = new Duel(a.getUniqueId(), b.getUniqueId(), kit, arena);
-        arena.busy = true;
-        duels.put(d.a, d);
-        duels.put(d.b, d);
-        prepare(a, kit, arena.spawn1);
-        prepare(b, kit, arena.spawn2);
-        countdown(d);
-        return true;
-    }
-
-    private void prepare(Player p, String kit, Location spawn) {
-        p.teleport(spawn);
-        p.setGameMode(GameMode.SURVIVAL);
-        p.setFlying(false);
-        p.setAllowFlight(false);
-        PlayerState.clearEffects(p);
-        p.getInventory().setContents(kits.get(kit));
-        p.setHealth(p.getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH).getValue());
-        p.setFoodLevel(20);
-        p.setSaturation(10);
-        p.setFireTicks(0);
-        p.setFallDistance(0);
-    }
-
-    private void countdown(Duel d) {
-        if (d.over) return;
-        Player a = Bukkit.getPlayer(d.a), b = Bukkit.getPlayer(d.b);
-        if (a == null || b == null) return;
-        if (d.seconds == 0) {
-            d.fighting = true;
-            title(a, "¡Pelea!", "", NamedTextColor.GREEN);
-            title(b, "¡Pelea!", "", NamedTextColor.GREEN);
-            return;
-        }
-        title(a, String.valueOf(d.seconds), "/duel cancel para salir", NamedTextColor.YELLOW);
-        title(b, String.valueOf(d.seconds), "/duel cancel para salir", NamedTextColor.YELLOW);
-        d.seconds--;
-        getServer().getScheduler().runTaskLater(this, () -> countdown(d), 20);
-    }
-
-    private void title(Player p, String big, String small, NamedTextColor color) {
-        p.showTitle(Title.title(Component.text(big, color, TextDecoration.BOLD), Component.text(small, NamedTextColor.GRAY),
-                Title.Times.times(Duration.ZERO, Duration.ofMillis(1100), Duration.ofMillis(200))));
-    }
-
-    /** Termina el duelo un tick despues, para no teletransportar en medio de un evento. */
-    void finish(Duel d, UUID winner, String reason) {
-        if (d.over) return;
-        d.over = true;
-        getServer().getScheduler().runTask(this, () -> close(d, winner, reason));
-    }
-
-    void end(Duel d, UUID winner, String reason) {
-        if (d.over) return;
-        d.over = true;
-        close(d, winner, reason);
-    }
-
-    private void close(Duel d, UUID winner, String reason) {
-        if (duels.get(d.a) != d) return;
-        duels.remove(d.a);
-        duels.remove(d.b);
-        d.arena.busy = false;
-        Player won = winner == null ? null : Bukkit.getPlayer(winner);
-        Player lost = winner == null ? null : Bukkit.getPlayer(d.other(winner));
-        // La vida se lee antes de devolverle sus cosas.
-        double hearts = won == null ? 0 : (won.getHealth() + won.getAbsorptionAmount()) / 2;
-        for (UUID u : List.of(d.a, d.b)) {
-            Player p = Bukkit.getPlayer(u);
-            if (p == null) continue;
-            if (!p.isDead()) PlayerState.restore(states, p);
-            if (winner == null) msg(p, reason, NamedTextColor.YELLOW);
-        }
-        if (won != null && lost != null) {
-            Bukkit.broadcast(prefix()
-                    .append(Component.text(won.getName(), NamedTextColor.GREEN))
-                    .append(Component.text(" derrotó a ", NamedTextColor.WHITE))
-                    .append(Component.text(lost.getName(), NamedTextColor.RED))
-                    .append(Component.text(" en ", NamedTextColor.WHITE))
-                    .append(Component.text(kitName(d.kit), NamedTextColor.YELLOW))
-                    .append(Component.text(" con " + String.format(Locale.US, "%.1f", hearts) + " ❤", NamedTextColor.RED)));
-            int delta = ranking.record(won, lost, d.kit);
-            msg(won, "+" + delta + " puntos en " + kitName(d.kit) + ".", NamedTextColor.AQUA);
-            msg(lost, "-" + delta + " puntos en " + kitName(d.kit) + ".", NamedTextColor.GRAY);
-            reward(won, lost);
-        }
-        economy.release(d.betId, winner);
-        if (d.bet > 0 && won != null) msg(won, "Te llevas el bote de " + money(d.bet * 2) + ".", NamedTextColor.GREEN);
-        d.arena.reset();
-    }
-
-    private void reward(Player p, Player loser) {
-        double amount = getConfig().getDouble("premio", 100);
-        if (amount <= 0 || economy.get() == null) return;
-        // Se cuenta por pareja, gane quien gane, y se guarda para que sobreviva a reinicios.
-        File file = new File(getDataFolder(), "premios.yml");
-        YamlConfiguration data = YamlConfiguration.loadConfiguration(file);
-        String today = LocalDate.now().toString();
-        if (!today.equals(data.getString("fecha"))) {
-            data = new YamlConfiguration();
-            data.set("fecha", today);
-        }
-        String a = p.getUniqueId().toString(), b = loser.getUniqueId().toString();
-        String pair = "parejas." + (a.compareTo(b) < 0 ? a + "_" + b : b + "_" + a);
-        int used = data.getInt(pair);
-        int max = getConfig().getInt("premios-por-dia-misma-persona", 3);
-        if (used >= max) {
-            msg(p, "Sin premio: ya se dieron " + max + " hoy entre ustedes dos.", NamedTextColor.GRAY);
-            return;
-        }
-        data.set(pair, used + 1);
-        try {
-            data.save(file);
-        } catch (IOException e) {
-            getLogger().warning("No pude guardar premios.yml, no se paga el premio: " + e);
-            return;
-        }
-        if (economy.pay(p, amount))
-            msg(p, "Ganaste " + money(amount) + " por tu victoria.", NamedTextColor.GREEN);
+        List<List<Player>> teams = teams(p, from, p, r.team());
+        if (teams == null || !teams.get(1).get(0).equals(p)) return;
+        matches.start(teams.get(0), teams.get(1), r.kit(), r.bet());
     }
 
     // ---------- Menus ----------
 
-    private void openMenu(Player p, Player target, double bet) {
+    private void openMenu(Player p, Player target, double bet, boolean team) {
         Menu m = new Menu(target.getUniqueId(), null);
         m.bet = bet;
+        m.team = team;
         m.inventory = Bukkit.createInventory(m, 27, Component.text("Reta a " + target.getName() + (bet > 0 ? " · " + money(bet) : "")));
         int slot = 0;
         for (String kit : kits.names()) m.inventory.setItem(slot++, button(Kits.icon(kit), kit));

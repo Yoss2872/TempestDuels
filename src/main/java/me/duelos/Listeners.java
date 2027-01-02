@@ -19,6 +19,7 @@ import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.Locale;
+import java.util.UUID;
 
 final class Listeners implements Listener {
     private final Duelos plugin;
@@ -61,10 +62,8 @@ final class Listeners implements Listener {
         Player p = e.getPlayer();
         plugin.outgoing.remove(p.getUniqueId());
         plugin.selections.remove(p.getUniqueId());
-        Duelos.Duel d = duel(p);
-        if (d == null) return;
-        d.over = false; // si estaba por cerrarse, cerrarlo ya, con el jugador aun conectado
-        plugin.end(d, d.fighting ? d.other(p.getUniqueId()) : null, p.getName() + " salió.");
+        plugin.matches.quit(p);
+        plugin.parties.leave(p.getUniqueId());
     }
 
     @EventHandler
@@ -81,8 +80,9 @@ final class Listeners implements Listener {
     public void damage(EntityDamageEvent e) {
         if (!(e.getEntity() instanceof Player p)) return;
         Duelos.Duel d = duel(p);
-        Player attacker = null;
-        if (e instanceof EntityDamageByEntityEvent by) {
+        // Incluye flechas, cristales y TNT: el jugador que causo el dano.
+        Player attacker = e.getDamageSource().getCausingEntity() instanceof Player a ? a : null;
+        if (attacker == null && e instanceof EntityDamageByEntityEvent by) {
             if (by.getDamager() instanceof Player a) attacker = a;
             else if (by.getDamager() instanceof Projectile pr && pr.getShooter() instanceof Player a) attacker = a;
         }
@@ -91,9 +91,17 @@ final class Listeners implements Listener {
             if (attacker != null && duel(attacker) != null) e.setCancelled(true);
             return;
         }
-        if (!d.fighting || d.over || (attacker != null && duel(attacker) != d)) {
+        long now = System.currentTimeMillis();
+        boolean rival = attacker != null && !attacker.equals(p);
+        if (!d.fighting || d.over || d.out.contains(p.getUniqueId()) || now < d.protectedUntil
+                || (rival && !rivals(d, attacker, p))) {
             e.setCancelled(true);
             return;
+        }
+        if (rival) {
+            d.lastAttacker = attacker.getUniqueId();
+            d.lastHit = now;
+            duel(attacker).protectedUntil = 0; // quien ataca pierde la proteccion
         }
         if (d.kit.equals("sumo")) {
             e.setDamage(0);
@@ -101,11 +109,12 @@ final class Listeners implements Listener {
         }
         if (d.kit.equals("box")) {
             e.setDamage(0);
-            if (attacker != null && e.getCause() == EntityDamageEvent.DamageCause.ENTITY_ATTACK
+            if (rival && e.getCause() == EntityDamageEvent.DamageCause.ENTITY_ATTACK
                     && p.getNoDamageTicks() <= p.getMaximumNoDamageTicks() / 2) {
-                int hits = d.hits.merge(attacker.getUniqueId(), 1, Integer::sum);
-                attacker.sendActionBar(net.kyori.adventure.text.Component.text("Golpes: " + hits + "/100"));
-                if (hits >= 100) plugin.finish(d, attacker.getUniqueId(), "100 golpes.");
+                UUID team = d.team(attacker.getUniqueId()).get(0);
+                int hits = d.hits.merge(team, 1, Integer::sum);
+                attacker.sendActionBar(Component.text("Golpes: " + hits + "/100"));
+                if (hits >= 100) plugin.matches.finish(d, team, "100 golpes.");
             }
             return;
         }
@@ -115,8 +124,16 @@ final class Listeners implements Listener {
             if (totem && e.getCause() != EntityDamageEvent.DamageCause.VOID
                     && e.getCause() != EntityDamageEvent.DamageCause.KILL) return;
             e.setCancelled(true); // nadie muere de verdad: no cae nada al suelo
-            plugin.finish(d, d.other(p.getUniqueId()), p.getName() + " cayó.");
+            plugin.matches.defeat(p, d, p.getName() + " cayó.");
         }
+    }
+
+    /** Si attacker puede hacer dano al jugador de la partida d. */
+    private boolean rivals(Duelos.Duel d, Player attacker, Player victim) {
+        Duelos.Duel other = duel(attacker);
+        if (other == null || other.over || other.out.contains(attacker.getUniqueId())) return false;
+        if (d.ffa) return other.ffa && other.arena == d.arena;
+        return other == d && d.team(attacker.getUniqueId()) != d.team(victim.getUniqueId());
     }
 
     @EventHandler
@@ -127,7 +144,7 @@ final class Listeners implements Listener {
         e.getDrops().clear();
         e.setKeepLevel(true);
         e.setDroppedExp(0);
-        plugin.finish(d, d.other(e.getEntity().getUniqueId()), e.getEntity().getName() + " cayo.");
+        plugin.matches.defeat(e.getEntity(), d, e.getEntity().getName() + " cayó.");
     }
 
     @EventHandler
@@ -157,7 +174,8 @@ final class Listeners implements Listener {
             }
             return;
         }
-        if (d.over) return;
+        if (d.over || d.out.contains(p.getUniqueId())) return;
+        Location spawn = d.teamB.contains(p.getUniqueId()) ? d.arena.spawn2 : d.arena.spawn1;
         if (!d.fighting) {
             if (e.getFrom().getX() != to.getX() || e.getFrom().getZ() != to.getZ()) {
                 Location stay = e.getFrom().clone();
@@ -166,11 +184,11 @@ final class Listeners implements Listener {
                 e.setTo(stay);
             }
         } else if (d.kit.equals("sumo") && p.isInWater()) {
-            plugin.finish(d, d.other(p.getUniqueId()), p.getName() + " cayo al agua.");
+            plugin.matches.defeat(p, d, p.getName() + " cayó al agua.");
         } else if (!d.arena.contains(to)) {
             // Salir por abajo cuenta como derrota; por los lados o arriba, regresas al spawn.
-            if (to.getBlockY() < d.arena.min[1]) plugin.finish(d, d.other(p.getUniqueId()), p.getName() + " cayo fuera.");
-            else e.setTo(p.getUniqueId().equals(d.a) ? d.arena.spawn1 : d.arena.spawn2);
+            if (to.getBlockY() < d.arena.min[1]) plugin.matches.defeat(p, d, p.getName() + " cayó fuera.");
+            else e.setTo(spawn);
         }
     }
 
@@ -318,7 +336,7 @@ final class Listeners implements Listener {
             Player t = plugin.getServer().getPlayer(m.target);
             plugin.getServer().getScheduler().runTask(plugin, () -> {
                 p.closeInventory();
-                if (t != null) plugin.sendRequest(p, t, m.chosen, m.bet);
+                if (t != null) plugin.sendRequest(p, t, m.chosen, m.bet, m.team);
             });
         }
     }
