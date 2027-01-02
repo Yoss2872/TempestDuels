@@ -373,10 +373,10 @@ public final class Duelos extends JavaPlugin {
         }
         Duel d = new Duel(a.getUniqueId(), b.getUniqueId(), kit, arena);
         arena.busy = true;
-        prepare(a, kit, arena.spawn1);
-        prepare(b, kit, arena.spawn2);
         duels.put(d.a, d);
         duels.put(d.b, d);
+        prepare(a, kit, arena.spawn1);
+        prepare(b, kit, arena.spawn2);
         countdown(d);
         return true;
     }
@@ -433,6 +433,7 @@ public final class Duelos extends JavaPlugin {
         if (duels.get(d.a) != d) return;
         duels.remove(d.a);
         duels.remove(d.b);
+        d.arena.busy = false;
         Player won = winner == null ? null : Bukkit.getPlayer(winner);
         Player lost = winner == null ? null : Bukkit.getPlayer(d.other(winner));
         // La vida se lee antes de devolverle sus cosas.
@@ -459,7 +460,6 @@ public final class Duelos extends JavaPlugin {
         economy.release(d.betId, winner);
         if (d.bet > 0 && won != null) msg(won, "Te llevas el bote de " + money(d.bet * 2) + ".", NamedTextColor.GREEN);
         d.arena.reset();
-        d.arena.busy = false;
     }
 
     private void reward(Player p, Player loser) {
